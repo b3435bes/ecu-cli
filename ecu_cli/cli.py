@@ -4,209 +4,18 @@ import argparse
 import sys
 from pathlib import Path
 
-from ecu_cli.core.bin_io import diff_bins, ensure_workspace, export_bin, prepare_bin_session, save_snapshot, sha256_file, undo_snapshot
-from ecu_cli.core.checksum import checksums
-from ecu_cli.core.editor import apply_math, read_grid, render_heatmap, render_table, write_grid
+from ecu_cli.core import checksum as checksums
+from ecu_cli.core.bin_io import sha256_file
+from ecu_cli.core.editor import (
+    apply_math,
+    read_grid,
+    render_heatmap,
+    render_table,
+    write_grid,
+)
 from ecu_cli.core.logger import stream_live_csv
-from ecu_cli.core.transport import default_export_dir, list_serial_ports
-from ecu_cli.core.xdf_gen import generate_xdf, parse_xdf_tables
-from ecu_cli.drivers.registry import registry
-
-
-def scan_bins(dirs: list[Path]) -> list[Path]:
-    found: dict[Path, Path] = {}
-    for d in dirs:
-        if d.exists():
-            for p in d.rglob("*.bin"):
-                if p.is_file():
-                    found.setdefault(p.resolve(), p)
-    return sorted(found.values(), key=lambda p: str(p).lower())
-
-
-def interactive_menu(work_root: Path, scan_dirs: list[Path]) -> None:
-    dirs = ensure_workspace(work_root)
-    bins = scan_bins(scan_dirs + [dirs["ori"], dirs["revisi"]])
-    if not bins:
-        print("Tidak ada file .bin ditemukan. Gunakan: ecu-cli --scan <folder>")
-        return
-    current_bin = bins[0]
-    export_dir = default_export_dir()
-    while True:
-        ori_path, draft_path = prepare_bin_session(work_root, current_bin)
-        data = draft_path.read_bytes()
-        print(f"\n=== ECU-CLI === BIN: {current_bin.name} ({len(data)}B) | EXPORT: {export_dir}")
-        print("1) Pilih BIN  2) Heatmap  3) Auto-XDF  4) Edit Tabel XDF  5) Diff  6) Hash  7) Undo  8) Export  0) Keluar")
-        opt = input("Pilih: ").strip()
-        if opt == "0":
-            break
-        if opt == "1":
-            for i, p in enumerate(bins, 1):
-                print(f"{i:2d}) {p}")
-            sel = input("Nomor: ").strip()
-            if sel.isdigit() and 1 <= int(sel) <= len(bins):
-                current_bin = bins[int(sel) - 1]
-        elif opt == "2":
-            print(render_heatmap(data))
-        elif opt == "3":
-            xdf_p, man_p, cnt = generate_xdf(draft_path, dirs["xdf"] / f"{current_bin.stem}_AUTO.xdf")
-            print(f"XDF: {xdf_p} ({cnt}) | Manifest: {man_p}")
-        elif opt == "4":
-            xdf_p = Path(input("Path .xdf: ").strip()).expanduser()
-            if not xdf_p.exists():
-                print("XDF tidak ditemukan.")
-                continue
-            tables = parse_xdf_tables(xdf_p)
-            for i, t in enumerate(tables, 1):
-                print(f"{i:2d}) 0x{t.addr:04X} {t.rows}x{t.cols} {t.title}")
-            sel = input("Pilih tabel (0 batal): ").strip()
-            if sel.isdigit() and 1 <= int(sel) <= len(tables):
-                tbl = tables[int(sel) - 1]
-                grid = read_grid(data, tbl)
-                print(render_table(grid, tbl))
-                expr = input("Math (+5/-2/%5/=100): ").strip()
-                if expr:
-                    save_snapshot(work_root, draft_path, "math")
-                    buf = bytearray(data)
-                    write_grid(buf, tbl, apply_math(grid, expr))
-                    draft_path.write_bytes(buf)
-        elif opt == "5":
-            s_ori, s_dr, diffs = diff_bins(ori_path, draft_path)
-            print(f"ORI={s_ori} DRAFT={s_dr} diff={len(diffs)} byte")
-        elif opt == "6":
-            print("ORI  :", sha256_file(ori_path))
-            print("DRAFT:", sha256_file(draft_path))
-        elif opt == "7":
-            print("Restore:", undo_snapshot(work_root, draft_path))
-        elif opt == "8":
-            out, digest = export_bin(draft_path, export_dir)
-            print(f"Export: {out} ({digest})")
-
-
-def build_parser() -> argparse.ArgumentParser:
-    vendors = registry.vendors()
-    p = argparse.ArgumentParser(prog="ecu-cli")
-    p.add_argument("--work", type=Path, default=Path.home() / "ecu_work")
-    p.add_argument("--scan", type=Path, action="append", default=[])
-    sub = p.add_subparsers(dest="cmd")
-    sub.add_parser("ports")
-    sub.add_parser("menu")
-    for name in ("read", "flash", "log"):
-        sp = sub.add_parser(name)
-        sp.add_argument("--vendor", choices=vendors, required=True)
-        sp.add_argument("--port", required=True)
-        if name in ("read", "log"):
-            sp.add_argument("--out", type=Path, required=True)
-        if name == "log":
-            sp.add_argument("--seconds", type=int, default=30)
-        if name == "flash":
-            sp.add_argument("--bin", type=Path, required=True)
-            sp.add_argument("--ori-backup", type=Path, required=True)
-            sp.add_argument("--yes-i-know-the-risk", action="store_true")
-    sp_x = sub.add_parser("gen-xdf")
-    sp_x.add_argument("--bin", type=Path, required=True)
-    sp_x.add_argument("--out", type=Path, required=True)
-    sp_c = sub.add_parser("checksum")
-    sp_c.add_argument("--vendor", choices=vendors, required=True)
-    sp_c.add_argument("--bin", type=Path, required=True)
-    return p
-
-
-def main() -> None:
-    args = build_parser().parse_args()
-    scan_dirs = args.scan or [Path.home() / "ecu_work" / "downloads", Path.home() / "Downloads"]
-    if args.cmd in (None, "menu"):
-        interactive_menu(args.work.expanduser(), scan_dirs)
-    elif args.cmd == "ports":
-        ports = list_serial_ports()
-        print("\n".join(f"{p.device} - {p.description}" for p in ports) or "Tidak ada port.")
-    elif args.cmd == "gen-xdf":
-        xdf_p, man_p, cnt = generate_xdf(args.bin, args.out)
-        print(f"XDF: {xdf_p} ({cnt}) | Manifest: {man_p}")
-    elif args.cmd == "checksum":
-        res = checksums.verify(args.vendor, args.bin.read_bytes())
-        print(f"ok={res.ok} algo={res.algorithm} msg={res.message}")
-    else:
-        drv = registry.get(args.vendor)
-        if args.cmd == "read":
-            print(drv.probe(args.port))
-            out = drv.read_bin(args.port, args.out)
-            print(f"Tersimpan: {out} ({sha256_file(out)})")
-        elif args.cmd == "log":
-            stream_live_csv(lambda: drv.read_live(args.port), args.out, seconds=args.seconds)
-        elif args.cmd == "flash":
-            if not args.ori_backup.exists() or not args.yes_i_know_the_risk:
-                sys.exit("GAGAL: --ori-backup dan --yes-i-know-the-risk wajib.")
-            drv.flash_bin(args.port, args.bin, "FLASH-CONFIRMED")
-
-from pathlib import Path
-
-
-def _pilih_bin(work_dir: Path) -> Path | None:
-    files = sorted(work_dir.glob("*.bin"))
-    if not files:
-        print(f"Tidak ada file .bin di {work_dir}/")
-        return None
-    print("\nDaftar file .bin:")
-    for i, f in enumerate(files, start=1):
-        print(f"  {i}. {f.name}")
-    try:
-        idx = int(input("Pilih nomor file (0 untuk batal): ").strip())
-        if idx == 0:
-            return None
-        return files[idx - 1]
-    except (ValueError, IndexError):
-        print("Pilihan tidak valid.")
-        return None
-
-
-def interactive_menu() -> None:
-    work_dir = Path("ecu_work")
-    work_dir.mkdir(exist_ok=True)
-    active_bin: Path | None = None
-    vendor = "honda_keihin"
-
-    while True:
-        print("\n=== ECU CLI ===")
-        print(f"File aktif : {active_bin if active_bin else '(belum dipilih)'}")
-        print(f"Vendor     : {vendor}")
-        print("1. Pilih file .bin dari ecu_work/")
-        print("2. Auto-generate XDF")
-        print("3. Cek Checksum")
-        print("4. Ganti Vendor (honda_keihin / yamaha_kline)")
-        print("0. Keluar")
-
-        pilihan = input("Pilih nomor: ").strip()
-
-        if pilihan == "1":
-            terpilih = _pilih_bin(work_dir)
-            if terpilih:
-                active_bin = terpilih
-                print(f"Aktif: {active_bin}")
-        elif pilihan == "2":
-            if not active_bin:
-                print("Pilih file .bin dulu (nomor 1).")
-            else:
-                xdf_p, man_p, cnt = generate_xdf(active_bin, work_dir)
-                print(f"XDF: {xdf_p} ({cnt}) | Manifest: {man_p}")
-        elif pilihan == "3":
-            if not active_bin:
-                print("Pilih file .bin dulu (nomor 1).")
-            else:
-                res = checksums.verify(vendor, active_bin.read_bytes())
-                print(f"ok={res.ok} algo={res.algorithm} msg={res.message}")
-        elif pilihan == "4":
-            print("1. honda_keihin\n2. yamaha_kline")
-            v = input("Pilih vendor: ").strip()
-            vendor = "yamaha_kline" if v == "2" else "honda_keihin"
-        elif pilihan == "0":
-            print("Keluar.")
-            break
-        else:
-            print("Masukkan angka 0-4.")
-
-
-from pathlib import Path
-import sys
+from ecu_cli.core.xdf_gen import XdfTableSpec, generate_xdf
+from ecu_cli.drivers import registry
 
 
 def _pilih_bin(work_dir: Path, label: str = "file .bin") -> Path | None:
@@ -272,15 +81,39 @@ def interactive_menu() -> None:
                 print("Pilih file .bin dulu (nomor 1).")
                 continue
             try:
-                from ecu_cli.core import editor
+                data = bytearray(active_bin.read_bytes())
+                print("\n" + render_heatmap(bytes(data), width=48, rows=12))
+                print("\nMode edit cepat:")
+                print("1. Hanya lihat heatmap")
+                print("2. Edit area tabel (input alamat hex, baris, kolom)")
+                mode = input("Pilih mode (1/2): ").strip()
+                if mode == "2":
+                    addr = int(input("Alamat awal hex (mis. 0x0000): ").strip(), 16)
+                    rows = int(input("Jumlah baris (mis. 4): ").strip())
+                    cols = int(input("Jumlah kolom (mis. 4): ").strip())
+                    elem = int(input("Ukuran elemen byte 1/2 (default 1): ").strip() or "1")
+                    signed = input("Signed? (y/n, default n): ").strip().lower() == "y"
 
-                if hasattr(editor, "run_interactive"):
-                    editor.run_interactive(active_bin)
-                elif hasattr(editor, "edit_bin"):
-                    editor.edit_bin(active_bin)
-                else:
-                    print("Modul editor ditemukan, tetapi fungsi masuknya bukan run_interactive/edit_bin.")
-                    print("Cek nama fungsi di ecu_cli/core/editor.py lalu sesuaikan nomor 3.")
+                    tbl = XdfTableSpec(
+                        name=f"Table_{addr:04X}",
+                        addr=addr,
+                        rows=rows,
+                        cols=cols,
+                        elemsize=elem,
+                        signed=signed,
+                    )
+                    grid = read_grid(bytes(data), tbl)
+                    print("\n" + render_table(grid, tbl))
+
+                    expr = input("Rumus edit (+10, -5, *1.05, =128, Enter batal): ").strip()
+                    if expr:
+                        new_grid = apply_math(grid, expr)
+                        write_grid(data, tbl, new_grid)
+                        out_name = input(f"Simpan sebagai (Enter = {active_bin.stem}_mod.bin): ").strip()
+                        out_path = work_dir / (out_name or f"{active_bin.stem}_mod.bin")
+                        out_path.write_bytes(bytes(data))
+                        active_bin = out_path
+                        print(f"Tersimpan & aktif: {out_path}")
             except Exception as exc:
                 print(f"Gagal membuka editor: {exc}")
 
@@ -359,9 +192,63 @@ def interactive_menu() -> None:
             print("Masukkan angka 0-9.")
 
 
-if __name__ == "__main__":
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="ecu-cli", description="Cross-platform ECU CLI suite")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp_xdf = sub.add_parser("xdf", help="Auto-generate XDF from BIN")
+    sp_xdf.add_argument("bin", type=Path)
+    sp_xdf.add_argument("out_dir", type=Path, nargs="?", default=Path("ecu_work"))
+
+    sp_cs = sub.add_parser("checksum", help="Verify BIN checksum")
+    sp_cs.add_argument("vendor")
+    sp_cs.add_argument("bin", type=Path)
+
+    sp_rd = sub.add_parser("read", help="Read dump from ECU")
+    sp_rd.add_argument("vendor")
+    sp_rd.add_argument("port")
+    sp_rd.add_argument("out", type=Path)
+
+    sp_log = sub.add_parser("log", help="Live CSV logging")
+    sp_log.add_argument("vendor")
+    sp_log.add_argument("port")
+    sp_log.add_argument("out", type=Path)
+
+    sp_fl = sub.add_parser("flash", help="Flash BIN to ECU (with guard)")
+    sp_fl.add_argument("vendor")
+    sp_fl.add_argument("port")
+    sp_fl.add_argument("bin", type=Path)
+    sp_fl.add_argument("--ori-backup", type=Path, required=True)
+    sp_fl.add_argument("--yes", action="store_true")
+
+    return p
+
+
+def main() -> None:
     if len(sys.argv) == 1:
         interactive_menu()
-    else:
-        main()
+        return
 
+    args = build_parser().parse_args()
+    if args.cmd == "xdf":
+        xdf_p, man_p, cnt = generate_xdf(args.bin, args.out_dir)
+        print(f"XDF: {xdf_p} ({cnt}) | Manifest: {man_p}")
+    elif args.cmd == "checksum":
+        res = checksums.verify(args.vendor, args.bin.read_bytes())
+        print(f"ok={res.ok} algo={res.algorithm} msg={res.message}")
+    else:
+        drv = registry.get(args.vendor)
+        if args.cmd == "read":
+            print(drv.probe(args.port))
+            out = drv.read_bin(args.port, args.out)
+            print(f"Tersimpan: {out} ({sha256_file(out)})")
+        elif args.cmd == "log":
+            stream_live_csv(lambda: drv.read_live(args.port), args.out)
+        elif args.cmd == "flash":
+            if not args.ori_backup.exists() or not args.yes:
+                sys.exit("GAGAL: --ori-backup dan --yes wajib disertakan")
+            drv.flash_bin(args.port, args.bin, "FLASH-CONFIRMED")
+
+
+if __name__ == "__main__":
+    main()
