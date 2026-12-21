@@ -205,9 +205,161 @@ def interactive_menu() -> None:
             print("Masukkan angka 0-4.")
 
 
-if __name__ == "__main__":
-    import sys
+from pathlib import Path
+import sys
 
+
+def _pilih_bin(work_dir: Path, label: str = "file .bin") -> Path | None:
+    files = sorted(work_dir.glob("*.bin"))
+    if not files:
+        print(f"Tidak ada file .bin di {work_dir}/")
+        return None
+    print(f"\nDaftar {label}:")
+    for i, f in enumerate(files, start=1):
+        print(f"  {i}. {f.name}")
+    try:
+        idx = int(input("Pilih nomor (0 untuk batal): ").strip())
+        if idx == 0:
+            return None
+        return files[idx - 1]
+    except (ValueError, IndexError):
+        print("Pilihan tidak valid.")
+        return None
+
+
+def interactive_menu() -> None:
+    work_dir = Path("ecu_work")
+    work_dir.mkdir(exist_ok=True)
+    active_bin: Path | None = None
+    vendor = "honda_keihin"
+    port = "/dev/ttyUSB0" if sys.platform != "win32" else "COM3"
+
+    while True:
+        print("\n=== ECU CLI (Interactive) ===")
+        print(f"File aktif : {active_bin if active_bin else '(belum dipilih)'}")
+        print(f"Vendor     : {vendor} | Port: {port}")
+        print("1. Pilih file .bin dari ecu_work/")
+        print("2. Auto-generate XDF")
+        print("3. Edit Map / Heatmap ASCII")
+        print("4. Cek & Verifikasi Checksum")
+        print("5. Read Dump dari ECU")
+        print("6. Live Logging CSV")
+        print("7. Flash ECU (dengan Flash Guard)")
+        print("8. Ganti Vendor (honda_keihin / yamaha_kline)")
+        print("9. Ganti Port Serial")
+        print("0. Keluar")
+
+        pilihan = input("Pilih nomor: ").strip()
+
+        if pilihan == "1":
+            terpilih = _pilih_bin(work_dir)
+            if terpilih:
+                active_bin = terpilih
+                print(f"Aktif: {active_bin}")
+
+        elif pilihan == "2":
+            if not active_bin:
+                print("Pilih file .bin dulu (nomor 1).")
+                continue
+            try:
+                xdf_p, man_p, cnt = generate_xdf(active_bin, work_dir)
+                print(f"XDF: {xdf_p} ({cnt}) | Manifest: {man_p}")
+            except Exception as exc:
+                print(f"Gagal generate XDF: {exc}")
+
+        elif pilihan == "3":
+            if not active_bin:
+                print("Pilih file .bin dulu (nomor 1).")
+                continue
+            try:
+                from ecu_cli.core import editor
+
+                if hasattr(editor, "run_interactive"):
+                    editor.run_interactive(active_bin)
+                elif hasattr(editor, "edit_bin"):
+                    editor.edit_bin(active_bin)
+                else:
+                    print("Modul editor ditemukan, tetapi fungsi masuknya bukan run_interactive/edit_bin.")
+                    print("Cek nama fungsi di ecu_cli/core/editor.py lalu sesuaikan nomor 3.")
+            except Exception as exc:
+                print(f"Gagal membuka editor: {exc}")
+
+        elif pilihan == "4":
+            if not active_bin:
+                print("Pilih file .bin dulu (nomor 1).")
+                continue
+            try:
+                res = checksums.verify(vendor, active_bin.read_bytes())
+                print(f"ok={res.ok} algo={res.algorithm} msg={res.message}")
+            except Exception as exc:
+                print(f"Gagal cek checksum: {exc}")
+
+        elif pilihan == "5":
+            nama = input("Nama file output (mis. dump_ori.bin): ").strip()
+            if not nama:
+                print("Dibatalkan.")
+                continue
+            out_path = work_dir / nama
+            try:
+                drv = registry.get(vendor)
+                print(drv.probe(port))
+                out = drv.read_bin(port, out_path)
+                print(f"Tersimpan: {out} ({sha256_file(out)})")
+                active_bin = Path(out)
+            except Exception as exc:
+                print(f"Gagal read ECU: {exc}")
+
+        elif pilihan == "6":
+            nama = input("Nama file CSV (mis. live_log.csv): ").strip() or "live_log.csv"
+            csv_path = work_dir / nama
+            try:
+                drv = registry.get(vendor)
+                print(f"Mulai logging ke {csv_path} (Ctrl+C untuk berhenti)...")
+                stream_live_csv(lambda: drv.read_live(port), csv_path)
+            except KeyboardInterrupt:
+                print("\nLogging dihentikan.")
+            except Exception as exc:
+                print(f"Gagal live logging: {exc}")
+
+        elif pilihan == "7":
+            if not active_bin:
+                print("Pilih file .bin yang akan di-flash dulu (nomor 1).")
+                continue
+            ori_backup = _pilih_bin(work_dir, label="file ORIGINAL BACKUP")
+            if not ori_backup or not ori_backup.exists():
+                print("Dibatalkan: file backup original wajib dipilih.")
+                continue
+            konfirmasi = input(f"Ketik FLASH-CONFIRMED untuk flash {active_bin.name}: ").strip()
+            if konfirmasi != "FLASH-CONFIRMED":
+                print("Dibatalkan: konfirmasi tidak sesuai.")
+                continue
+            try:
+                drv = registry.get(vendor)
+                drv.flash_bin(port, active_bin, "FLASH-CONFIRMED")
+                print("Flash selesai.")
+            except Exception as exc:
+                print(f"Gagal flash ECU: {exc}")
+
+        elif pilihan == "8":
+            print("1. honda_keihin\n2. yamaha_kline")
+            v = input("Pilih vendor: ").strip()
+            vendor = "yamaha_kline" if v == "2" else "honda_keihin"
+            print(f"Vendor aktif: {vendor}")
+
+        elif pilihan == "9":
+            baru = input(f"Masukkan port serial (saat ini {port}): ").strip()
+            if baru:
+                port = baru
+                print(f"Port aktif: {port}")
+
+        elif pilihan == "0":
+            print("Keluar.")
+            break
+        else:
+            print("Masukkan angka 0-9.")
+
+
+if __name__ == "__main__":
     if len(sys.argv) == 1:
         interactive_menu()
     else:
