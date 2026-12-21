@@ -137,3 +137,79 @@ def main() -> None:
             if not args.ori_backup.exists() or not args.yes_i_know_the_risk:
                 sys.exit("GAGAL: --ori-backup dan --yes-i-know-the-risk wajib.")
             drv.flash_bin(args.port, args.bin, "FLASH-CONFIRMED")
+
+from pathlib import Path
+
+
+def _pilih_bin(work_dir: Path) -> Path | None:
+    files = sorted(work_dir.glob("*.bin"))
+    if not files:
+        print(f"Tidak ada file .bin di {work_dir}/")
+        return None
+    print("\nDaftar file .bin:")
+    for i, f in enumerate(files, start=1):
+        print(f"  {i}. {f.name}")
+    try:
+        idx = int(input("Pilih nomor file (0 untuk batal): ").strip())
+        if idx == 0:
+            return None
+        return files[idx - 1]
+    except (ValueError, IndexError):
+        print("Pilihan tidak valid.")
+        return None
+
+
+def interactive_menu() -> None:
+    work_dir = Path("ecu_work")
+    work_dir.mkdir(exist_ok=True)
+    active_bin: Path | None = None
+    vendor = "honda_keihin"
+
+    while True:
+        print("\n=== ECU CLI ===")
+        print(f"File aktif : {active_bin if active_bin else '(belum dipilih)'}")
+        print(f"Vendor     : {vendor}")
+        print("1. Pilih file .bin dari ecu_work/")
+        print("2. Auto-generate XDF")
+        print("3. Cek Checksum")
+        print("4. Ganti Vendor (honda_keihin / yamaha_kline)")
+        print("0. Keluar")
+
+        pilihan = input("Pilih nomor: ").strip()
+
+        if pilihan == "1":
+            terpilih = _pilih_bin(work_dir)
+            if terpilih:
+                active_bin = terpilih
+                print(f"Aktif: {active_bin}")
+        elif pilihan == "2":
+            if not active_bin:
+                print("Pilih file .bin dulu (nomor 1).")
+            else:
+                xdf_p, man_p, cnt = generate_xdf(active_bin, work_dir)
+                print(f"XDF: {xdf_p} ({cnt}) | Manifest: {man_p}")
+        elif pilihan == "3":
+            if not active_bin:
+                print("Pilih file .bin dulu (nomor 1).")
+            else:
+                res = checksums.verify(vendor, active_bin.read_bytes())
+                print(f"ok={res.ok} algo={res.algorithm} msg={res.message}")
+        elif pilihan == "4":
+            print("1. honda_keihin\n2. yamaha_kline")
+            v = input("Pilih vendor: ").strip()
+            vendor = "yamaha_kline" if v == "2" else "honda_keihin"
+        elif pilihan == "0":
+            print("Keluar.")
+            break
+        else:
+            print("Masukkan angka 0-4.")
+
+
+if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) == 1:
+        interactive_menu()
+    else:
+        main()
+
